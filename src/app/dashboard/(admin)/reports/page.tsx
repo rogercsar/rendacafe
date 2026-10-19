@@ -40,7 +40,7 @@ const ALL_REPORTS: Report[] = [
     { id: 8, category: 'Financeiro', title: 'Relatório por Máquina', description: 'Taxas e recebimentos agrupados por máquina (Infinity Pay, Pagseguro, etc)', type: 'XLS' },
     { id: 9, category: 'Financeiro', title: 'DRE Gerencial', description: 'Demonstrativo de Resultados do Exercício', type: 'PDF' },
     { id: 10, category: 'Financeiro', title: 'Fluxo de Caixa', description: 'Entradas e saídas previstas x realizadas', type: 'XLS' },
-    { id: 11, category: 'Financeiro', title: 'Contas a Receber', description: 'Recebíveis de cartão e boletos', type: 'CSV' },
+    { id: 11, category: 'Financeiro', title: 'Contas a Receber (Vendas em Nota)', description: 'Detalhamento de vendas a prazo/nota, clientes e status de recebimento', type: 'CSV' },
 
     // Clientes
     { id: 12, category: 'Clientes', title: 'Clientes por Categoria', description: 'Agrupamento de clientes por perfil/categoria', type: 'CSV' },
@@ -255,11 +255,11 @@ export default function ReportsPage() {
     };
 
     const reportHasFilter = (reportId: number, filterType: 'customer' | 'category' | 'machine' | 'size' | 'employee') => {
-        const customerReports = [4, 5, 12, 13, 14, 15, 22];
+        const customerReports = [4, 5, 11, 12, 13, 14, 15, 22];
         const categoryReports = [2, 6, 12, 22, 19, 20];
         const machineReports = [8];
         const sizeReports = [3, 14];
-        const employeeReports = [1, 7, 23];
+        const employeeReports = [1, 7, 11, 23];
 
         if (filterType === 'customer') return customerReports.includes(reportId);
         if (filterType === 'category') return categoryReports.includes(reportId);
@@ -284,7 +284,14 @@ export default function ReportsPage() {
             let query;
             let dateColumn = 'created_at';
 
-            if (selectedReport?.category === 'Vendas') {
+            if (selectedReport?.id === 11) {
+                // Relatório de Contas a Receber: Vendas em Nota
+                query = supabase.from('sales')
+                    .select('id, created_at, total_amount, payment_method, installments, status, customer_id, user_id, customers(name, phone), profiles!sales_user_id_fkey(full_name)')
+                    .ilike('payment_method', '%nota%')
+                    .order('created_at', { ascending: false });
+                dateColumn = 'created_at';
+            } else if (selectedReport?.category === 'Vendas') {
                 if (selectedReport.id === 22) {
                     query = supabase.from('sale_items')
                         .select('quantity, unit_price, sales(created_at, payment_method, customers(id, name), profiles!sales_user_id_fkey(full_name)), products(name, category, size, color)')
@@ -331,12 +338,12 @@ export default function ReportsPage() {
 
             if (selectedReport) {
                 if (reportHasFilter(selectedReport.id, 'employee') && selectedReportEmployee !== 'Todos') {
-                    if (selectedReport.category === 'Vendas') {
+                    if (selectedReport.category === 'Vendas' || selectedReport.id === 11) {
                         query = query.eq(selectedReport.id === 22 ? 'sales.user_id' : 'user_id', selectedReportEmployee);
                     }
                 }
                 if (reportHasFilter(selectedReport.id, 'customer') && selectedReportCustomer !== 'Todos') {
-                    if (selectedReport.category === 'Vendas') {
+                    if (selectedReport.category === 'Vendas' || selectedReport.id === 11) {
                         query = query.eq(selectedReport.id === 22 ? 'sales.customer_id' : 'customer_id', selectedReportCustomer);
                     } else if (selectedReport.category === 'Clientes') {
                         query = query.eq('id', selectedReportCustomer);
@@ -511,6 +518,60 @@ export default function ReportsPage() {
                     Quantidade_Vendida: productStats[prod].quantity,
                     Faturamento_Total: productStats[prod].total.toFixed(2)
                 })).sort((a, b) => Number(b.Quantidade_Vendida) - Number(a.Quantidade_Vendida));
+            } else if (selectedReport?.id === 11) {
+                let grandTotalNota = 0;
+                let pendingTotalNota = 0;
+                let receivedTotalNota = 0;
+
+                const rows = data.map((sale: any) => {
+                    const saleTotal = Number(sale.total_amount || 0);
+                    const isCompleted = sale.status === 'completed';
+                    const isCancelled = sale.status === 'cancelled';
+
+                    if (!isCancelled) {
+                        grandTotalNota += saleTotal;
+                        if (isCompleted) {
+                            receivedTotalNota += saleTotal;
+                        } else {
+                            pendingTotalNota += saleTotal;
+                        }
+                    }
+
+                    const dateFormatted = new Date(sale.created_at).toLocaleString('pt-BR', {
+                        day: '2-digit',
+                        month: '2-digit',
+                        year: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit'
+                    });
+
+                    return {
+                        ID_Venda: `#${sale.id.slice(0, 8)}`,
+                        Data_Venda: dateFormatted,
+                        Cliente: sale.customers?.name || 'Cliente Balcão',
+                        Telefone: sale.customers?.phone || '-',
+                        Vendedora: sale.profiles?.full_name || 'Não informada',
+                        Forma_Pagamento: sale.payment_method || 'Nota',
+                        Parcelas: sale.installments ? `${sale.installments}x` : '1x',
+                        Valor_Total: saleTotal.toFixed(2),
+                        Status: isCompleted ? 'RECEBIDO (Baixado)' : isCancelled ? 'CANCELADA' : 'PENDENTE (A Receber)'
+                    };
+                });
+
+                // Linha de resumo no final
+                rows.push({
+                    ID_Venda: '=== TOTAIS ===',
+                    Data_Venda: `${data.length} vendas em nota`,
+                    Cliente: `Pendentes: R$ ${pendingTotalNota.toFixed(2)}`,
+                    Telefone: `Recebidos: R$ ${receivedTotalNota.toFixed(2)}`,
+                    Vendedora: '---',
+                    Forma_Pagamento: '---',
+                    Parcelas: '---',
+                    Valor_Total: grandTotalNota.toFixed(2),
+                    Status: `Total Geral: R$ ${grandTotalNota.toFixed(2)}`
+                });
+
+                flattenedData = rows;
             } else {
                 flattenedData = data.map((item: any) => {
                     const flatObj: any = {};

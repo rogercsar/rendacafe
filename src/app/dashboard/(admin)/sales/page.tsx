@@ -10,6 +10,10 @@ import { Pagination } from '@/components/ui/Pagination';
 
 export default function SalesPage() {
     const [searchTerm, setSearchTerm] = useState('');
+    const [originFilter, setOriginFilter] = useState('');
+    const [paymentFilter, setPaymentFilter] = useState('');
+    const [statusFilter, setStatusFilter] = useState('');
+    const [dateFilter, setDateFilter] = useState('');
     const [sales, setSales] = useState<any[]>([]);
     const [loading, setLoading] = useState(true);
     const [selectedSale, setSelectedSale] = useState<any>(null);
@@ -20,7 +24,7 @@ export default function SalesPage() {
 
     useEffect(() => {
         fetchSales();
-    }, [currentPage]);
+    }, [currentPage, originFilter, paymentFilter, statusFilter, dateFilter]);
 
     const fetchSales = async () => {
         setLoading(true);
@@ -28,7 +32,7 @@ export default function SalesPage() {
             const from = (currentPage - 1) * itemsPerPage;
             const to = from + itemsPerPage - 1;
 
-            const { data, error, count } = await supabase
+            let query = supabase
                 .from('sales')
                 .select(`
                     *,
@@ -40,7 +44,25 @@ export default function SalesPage() {
                         unit_price,
                         products (name)
                     )
-                `, { count: 'exact' })
+                `, { count: 'exact' });
+
+            if (statusFilter) {
+                query = query.eq('status', statusFilter);
+            }
+
+            if (paymentFilter) {
+                query = query.ilike('payment_method', `%${paymentFilter}%`);
+            }
+
+            if (originFilter) {
+                query = query.ilike('source', `%${originFilter}%`);
+            }
+
+            if (dateFilter) {
+                query = query.gte('created_at', `${dateFilter}T00:00:00`).lte('created_at', `${dateFilter}T23:59:59`);
+            }
+
+            const { data, error, count } = await query
                 .order('created_at', { ascending: false })
                 .range(from, to);
 
@@ -145,28 +167,35 @@ export default function SalesPage() {
                     <Select
                         options={[
                             { id: '', name: 'Origem (Todas)' },
-                            { id: 'Loja', name: 'Loja' },
+                            { id: 'Loja', name: 'Loja Física' },
                             { id: 'Evento', name: 'Eventos' },
-                            { id: 'Orçamento', name: 'Orçamentos' }
+                            { id: 'Orçamento', name: 'Orçamentos' },
+                            { id: 'Malinha', name: 'Malinhas' }
                         ]}
-                        value=""
+                        value={originFilter}
                         valueType="id"
-                        onChange={() => {}}
+                        onChange={(val: string) => {
+                            setOriginFilter(val);
+                            setCurrentPage(1);
+                        }}
                         placeholder="Origem"
                         icon={<Tag size={18} />}
                     />
                     <Select
                         options={[
                             { id: '', name: 'Pagamento (Todos)' },
-                            { id: 'Pix', name: 'Pix' },
-                            { id: 'Cash', name: 'Dinheiro' },
-                            { id: 'Credit Card', name: 'Crédito' },
-                            { id: 'Debit Card', name: 'Débito' },
-                            { id: 'Nota', name: 'Nota' }
+                            { id: 'pix', name: 'Pix' },
+                            { id: 'dinheiro', name: 'Dinheiro' },
+                            { id: 'credito', name: 'Crédito' },
+                            { id: 'debito', name: 'Débito' },
+                            { id: 'nota', name: 'Nota (A Receber)' }
                         ]}
-                        value=""
+                        value={paymentFilter}
                         valueType="id"
-                        onChange={() => {}}
+                        onChange={(val: string) => {
+                            setPaymentFilter(val);
+                            setCurrentPage(1);
+                        }}
                         placeholder="Pagamento"
                         icon={<DollarSign size={18} />}
                     />
@@ -174,21 +203,61 @@ export default function SalesPage() {
                         options={[
                             { id: '', name: 'Status (Todos)' },
                             { id: 'completed', name: 'Concluída' },
-                            { id: 'refunded', name: 'Reembolsada' }
+                            { id: 'pending', name: 'Pendente (A Receber)' },
+                            { id: 'cancelled', name: 'Cancelada' }
                         ]}
-                        value=""
+                        value={statusFilter}
                         valueType="id"
-                        onChange={() => {}}
+                        onChange={(val: string) => {
+                            setStatusFilter(val);
+                            setCurrentPage(1);
+                        }}
                         placeholder="Status"
                         icon={<Activity size={18} />}
                     />
-                    <div className="relative">
+                    <div className="relative flex items-center">
                         <input
                             type="date"
+                            value={dateFilter}
+                            onChange={(e) => {
+                                setDateFilter(e.target.value);
+                                setCurrentPage(1);
+                            }}
                             className="w-full px-3 py-2.5 border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-neutral-900 bg-white"
                         />
+                        {dateFilter && (
+                            <button
+                                onClick={() => {
+                                    setDateFilter('');
+                                    setCurrentPage(1);
+                                }}
+                                className="absolute right-2 text-xs text-neutral-400 hover:text-neutral-700 p-1"
+                                title="Limpar data"
+                            >
+                                ✕
+                            </button>
+                        )}
                     </div>
                 </div>
+
+                {(searchTerm || originFilter || paymentFilter || statusFilter || dateFilter) && (
+                    <div className="flex justify-between items-center text-xs text-neutral-500 pt-1 border-t border-neutral-100">
+                        <span>Filtros ativos</span>
+                        <button
+                            onClick={() => {
+                                setSearchTerm('');
+                                setOriginFilter('');
+                                setPaymentFilter('');
+                                setStatusFilter('');
+                                setDateFilter('');
+                                setCurrentPage(1);
+                            }}
+                            className="text-neutral-900 hover:underline font-bold"
+                        >
+                            Limpar todos os filtros
+                        </button>
+                    </div>
+                )}
             </div>
 
             <div className="bg-white rounded-xl border border-neutral-200 overflow-hidden shadow-sm">
@@ -214,6 +283,7 @@ export default function SalesPage() {
                                     <td className="px-6 py-4 whitespace-nowrap text-sm text-neutral-500">{new Date(sale.created_at).toLocaleString('pt-BR')}</td>
                                     <td className="px-6 py-4 text-sm text-neutral-900">
                                         <div className="font-medium">{sale.customers?.name || 'Venda Balcão'}</div>
+                                        {sale.source && <span className="text-[11px] text-neutral-400 font-medium">Origem: {sale.source}</span>}
                                     </td>
                                     <td className="px-6 py-4 whitespace-nowrap text-sm text-neutral-500 uppercase">{sale.payment_method}</td>
                                     <td className="px-6 py-4 whitespace-nowrap text-sm text-neutral-500 text-center">-</td>

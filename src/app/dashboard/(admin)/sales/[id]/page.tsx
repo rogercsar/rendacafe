@@ -2,7 +2,7 @@
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { supabase } from '@/lib/supabase';
-import { ArrowLeft, Printer, Share2, Calendar, User, CreditCard, ShoppingBag, Truck, Loader2, FileText, Users } from 'lucide-react';
+import { ArrowLeft, Printer, Share2, Calendar, User, CreditCard, ShoppingBag, Truck, Loader2, FileText, Users, CheckCircle, X, DollarSign } from 'lucide-react';
 import FiscalCoupon from '@/components/pos/FiscalCoupon';
 
 export default function SaleDetailsPage({ params: paramsPromise }: { params: Promise<{ id: string }> }) {
@@ -10,6 +10,13 @@ export default function SaleDetailsPage({ params: paramsPromise }: { params: Pro
     const [sale, setSale] = useState<any>(null);
     const [loading, setLoading] = useState(true);
     const [showReceipt, setShowReceipt] = useState(false);
+
+    // Baixa na Nota State
+    const [showBaixaModal, setShowBaixaModal] = useState(false);
+    const [selectedPaymentForBaixa, setSelectedPaymentForBaixa] = useState<any>(null);
+    const [baixaMethod, setBaixaMethod] = useState('pix');
+    const [baixaDate, setBaixaDate] = useState(() => new Date().toISOString().split('T')[0]);
+    const [baixaLoading, setBaixaLoading] = useState(false);
 
 
     useEffect(() => {
@@ -61,6 +68,86 @@ export default function SaleDetailsPage({ params: paramsPromise }: { params: Pro
         fetchSaleDetails();
     }, [params.id]);
 
+    const isPending = sale?.status === 'pending' || (sale?.payments && sale.payments.some((p: any) => p.status === 'pending'));
+    const pendingAmount = sale?.payments && sale.payments.length > 0
+        ? sale.payments.filter((p: any) => p.status === 'pending').reduce((sum: number, p: any) => sum + Number(p.amount || 0), 0)
+        : Number(sale?.total_amount || 0);
+
+    const openBaixaModal = (payment?: any) => {
+        setSelectedPaymentForBaixa(payment || null);
+        setBaixaMethod('pix');
+        setBaixaDate(new Date().toISOString().split('T')[0]);
+        setShowBaixaModal(true);
+    };
+
+    const handleConfirmBaixa = async () => {
+        setBaixaLoading(true);
+        try {
+            if (selectedPaymentForBaixa) {
+                // Dar baixa em uma parcela específica
+                const { error: txError } = await supabase
+                    .from('financial_transactions')
+                    .update({
+                        status: 'paid',
+                        date: baixaDate,
+                        payment_method: `${selectedPaymentForBaixa.payment_method || 'nota'} (pago via ${baixaMethod})`
+                    })
+                    .eq('id', selectedPaymentForBaixa.id);
+
+                if (txError) throw txError;
+
+                const updatedPayments = sale.payments.map((p: any) =>
+                    p.id === selectedPaymentForBaixa.id ? { ...p, status: 'paid', payment_method: `${p.payment_method || 'nota'} (pago via ${baixaMethod})` } : p
+                );
+                const remainingPending = updatedPayments.some((p: any) => p.status === 'pending');
+
+                if (!remainingPending) {
+                    await supabase.from('sales').update({ status: 'completed' }).eq('id', sale.id);
+                }
+
+                setSale((prev: any) => ({
+                    ...prev,
+                    status: remainingPending ? prev.status : 'completed',
+                    payments: updatedPayments
+                }));
+                alert('Parcela baixada com sucesso!');
+            } else {
+                // Dar baixa em toda a venda / todas as parcelas
+                const { error: txError } = await supabase
+                    .from('financial_transactions')
+                    .update({
+                        status: 'paid',
+                        date: baixaDate,
+                        payment_method: `nota (pago via ${baixaMethod})`
+                    })
+                    .eq('sale_id', sale.id)
+                    .eq('status', 'pending');
+
+                if (txError) throw txError;
+
+                const { error: saleError } = await supabase
+                    .from('sales')
+                    .update({ status: 'completed' })
+                    .eq('id', sale.id);
+
+                if (saleError) throw saleError;
+
+                setSale((prev: any) => ({
+                    ...prev,
+                    status: 'completed',
+                    payments: prev.payments ? prev.payments.map((p: any) => ({ ...p, status: 'paid' })) : []
+                }));
+                alert('Nota baixada com sucesso! Venda marcada como Concluída.');
+            }
+            setShowBaixaModal(false);
+        } catch (err: any) {
+            console.error('Erro ao dar baixa:', err);
+            alert('Erro ao dar baixa na nota: ' + err.message);
+        } finally {
+            setBaixaLoading(false);
+        }
+    };
+
     if (loading) {
         return (
             <div className="flex flex-col items-center justify-center min-h-[400px] gap-3">
@@ -97,7 +184,7 @@ export default function SaleDetailsPage({ params: paramsPromise }: { params: Pro
                                 ? 'bg-green-100 text-green-700 border-green-200' 
                                 : 'bg-yellow-100 text-yellow-700 border-yellow-200'
                             }`}>
-                                {sale.status === 'completed' ? 'Concluída' : 'Pendente'}
+                                {sale.status === 'completed' ? 'Concluída' : 'Pendente (A Receber)'}
                             </span>
                         </div>
                         <div className="text-neutral-500 flex items-center gap-2 text-sm mt-1">
@@ -105,7 +192,15 @@ export default function SaleDetailsPage({ params: paramsPromise }: { params: Pro
                         </div>
                     </div>
                 </div>
-                <div className="flex gap-2 w-full md:w-auto">
+                <div className="flex flex-wrap gap-2 w-full md:w-auto">
+                    {isPending && (
+                        <button 
+                            onClick={() => openBaixaModal()}
+                            className="flex-1 md:flex-none justify-center flex items-center gap-2 px-4 py-2.5 bg-emerald-600 text-white rounded-lg hover:bg-emerald-700 font-bold shadow-sm transition-all"
+                        >
+                            <CheckCircle size={18} /> <span>Dar Baixa na Nota</span>
+                        </button>
+                    )}
                     <button onClick={() => window.print()} className="flex-1 md:flex-none justify-center flex items-center gap-2 px-4 py-2.5 bg-white border border-neutral-200 rounded-lg hover:bg-neutral-50 text-neutral-700 font-medium shadow-sm transition-all">
                         <Printer size={18} /> <span className="hidden sm:inline">Imprimir</span>
                     </button>
@@ -238,37 +333,68 @@ export default function SaleDetailsPage({ params: paramsPromise }: { params: Pro
                         <div className="space-y-3">
                             {sale.payments && sale.payments.length > 0 ? (
                                 sale.payments.map((p: any, i: number) => (
-                                    <div key={i} className="flex justify-between items-center pb-2 border-b border-neutral-50 last:border-0">
-                                        <div>
-                                            <p className="font-bold text-neutral-900 text-xs uppercase">{p.payment_method || sale.payment_method}</p>
-                                            <p className="text-[10px] text-neutral-400 uppercase tracking-widest">{new Date(p.date || sale.created_at).toLocaleDateString()}</p>
+                                    <div key={i} className="flex justify-between items-center py-2.5 border-b border-neutral-100 last:border-0 gap-3">
+                                        <div className="flex-1 min-w-0">
+                                            <div className="flex items-center gap-2">
+                                                <p className="font-bold text-neutral-900 text-xs uppercase truncate">{p.payment_method || sale.payment_method}</p>
+                                                <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                                    p.status === 'paid' ? 'bg-green-100 text-green-700' : 'bg-yellow-100 text-yellow-700'
+                                                }`}>
+                                                    {p.status === 'paid' ? 'PAGO' : 'PENDENTE'}
+                                                </span>
+                                            </div>
+                                            <p className="text-[10px] text-neutral-400 uppercase tracking-widest mt-0.5">
+                                                Venc/Data: {new Date(p.date || sale.created_at).toLocaleDateString('pt-BR')}
+                                            </p>
                                         </div>
-                                        <p className="font-black text-neutral-900 text-sm">R$ {Number(p.amount).toFixed(2)}</p>
+                                        <div className="flex items-center gap-2">
+                                            <p className="font-black text-neutral-900 text-sm whitespace-nowrap">R$ {Number(p.amount).toFixed(2)}</p>
+                                            {p.status === 'pending' && (
+                                                <button
+                                                    onClick={() => openBaixaModal(p)}
+                                                    className="px-2 py-1 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200 rounded text-xs font-bold transition-colors flex items-center gap-1 shadow-sm"
+                                                    title="Dar baixa nesta parcela"
+                                                >
+                                                    <CheckCircle size={12} /> Baixar
+                                                </button>
+                                            )}
+                                        </div>
                                     </div>
                                 ))
                             ) : (
-                                <div className="flex justify-between items-center">
-                                    <div>
-                                        <p className="font-bold text-neutral-900 uppercase">{sale.payment_method}</p>
-                                        {sale.installments > 1 && (
-                                            <p className="text-xs text-neutral-500 mt-0.5">{sale.installments}x Parcelas</p>
-                                        )}
+                                <div className="space-y-3">
+                                    <div className="flex justify-between items-center">
+                                        <div>
+                                            <p className="font-bold text-neutral-900 uppercase">{sale.payment_method}</p>
+                                            {sale.installments > 1 && (
+                                                <p className="text-xs text-neutral-500 mt-0.5">{sale.installments}x Parcelas</p>
+                                            )}
+                                        </div>
+                                        <span className={`px-2.5 py-1 rounded-md text-xs font-bold border ${
+                                            sale.status === 'completed' ? 'bg-green-100 text-green-700 border-green-200' : 'bg-yellow-100 text-yellow-700 border-yellow-200'
+                                        }`}>
+                                            {sale.status === 'completed' ? 'PAGO' : 'PENDENTE'}
+                                        </span>
                                     </div>
-                                    <span className={`px-2.5 py-1 rounded-md text-xs font-bold border ${
-                                        sale.status === 'completed' ? 'bg-green-100 text-green-700 border-green-200' : 'bg-yellow-100 text-yellow-700 border-yellow-200'
-                                    }`}>
-                                        {sale.status === 'completed' ? 'PAGO' : 'PENDENTE'}
-                                    </span>
+                                    {sale.status === 'pending' && (
+                                        <button
+                                            onClick={() => openBaixaModal()}
+                                            className="w-full py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-colors flex items-center justify-center gap-2 shadow-sm"
+                                        >
+                                            <CheckCircle size={14} /> Dar Baixa na Nota
+                                        </button>
+                                    )}
                                 </div>
                             )}
 
-                            {sale.payments && sale.payments.length > 0 && (
-                                <div className="pt-2 flex justify-between items-center">
-                                     <span className={`px-2 py-0.5 rounded text-[10px] font-black border ${
-                                        sale.status === 'completed' ? 'bg-green-50 text-green-700 border-green-200' : 'bg-yellow-50 text-yellow-700 border-yellow-200'
-                                    }`}>
-                                        {sale.status === 'completed' ? 'STATUS: PAGO' : 'STATUS: PENDENTE'}
-                                    </span>
+                            {sale.payments && sale.payments.length > 0 && isPending && (
+                                <div className="pt-2 border-t border-neutral-100">
+                                    <button
+                                        onClick={() => openBaixaModal()}
+                                        className="w-full py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-colors flex items-center justify-center gap-2 shadow-sm"
+                                    >
+                                        <CheckCircle size={14} /> Dar Baixa em Todas as Parcelas
+                                    </button>
                                 </div>
                             )}
                         </div>
@@ -313,6 +439,103 @@ export default function SaleDetailsPage({ params: paramsPromise }: { params: Pro
                         sellerName: sale.seller?.full_name || 'Sistema'
                     }}
                 />
+            )}
+
+            {/* Modal de Baixa na Nota */}
+            {showBaixaModal && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm animate-in fade-in">
+                    <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-neutral-200 space-y-5 animate-in zoom-in-95">
+                        <div className="flex justify-between items-center border-b border-neutral-100 pb-3">
+                            <div className="flex items-center gap-2 text-emerald-600">
+                                <CheckCircle size={22} />
+                                <h3 className="font-bold text-neutral-900 text-lg">Dar Baixa na Nota</h3>
+                            </div>
+                            <button
+                                onClick={() => setShowBaixaModal(false)}
+                                className="p-1 text-neutral-400 hover:text-neutral-600 rounded-lg hover:bg-neutral-100 transition-colors"
+                            >
+                                <X size={20} />
+                            </button>
+                        </div>
+
+                        <div className="bg-neutral-50 p-3.5 rounded-xl border border-neutral-200 space-y-1.5 text-sm">
+                            <div className="flex justify-between text-neutral-600">
+                                <span>Venda:</span>
+                                <span className="font-bold text-neutral-900">#{sale.id.slice(0, 8)}</span>
+                            </div>
+                            <div className="flex justify-between text-neutral-600">
+                                <span>Cliente:</span>
+                                <span className="font-bold text-neutral-900">{sale.customers?.name || 'Venda Balcão'}</span>
+                            </div>
+                            <div className="flex justify-between text-neutral-900 font-bold pt-1 border-t border-neutral-200 text-base">
+                                <span>Valor a Baixar:</span>
+                                <span className="text-emerald-600">
+                                    R$ {selectedPaymentForBaixa ? Number(selectedPaymentForBaixa.amount).toFixed(2) : pendingAmount.toFixed(2)}
+                                </span>
+                            </div>
+                            {selectedPaymentForBaixa && (
+                                <p className="text-xs text-neutral-500 pt-1">
+                                    Item: {selectedPaymentForBaixa.payment_method || 'Parcela'}
+                                </p>
+                            )}
+                        </div>
+
+                        <div className="space-y-4">
+                            <div>
+                                <label className="block text-xs font-bold text-neutral-700 uppercase mb-1">
+                                    Forma de Recebimento
+                                </label>
+                                <select
+                                    value={baixaMethod}
+                                    onChange={(e) => setBaixaMethod(e.target.value)}
+                                    className="w-full px-3 py-2 border border-neutral-300 rounded-lg text-sm text-neutral-900 font-medium bg-white focus:outline-none focus:ring-2 focus:ring-neutral-900"
+                                >
+                                    <option value="pix">Pix</option>
+                                    <option value="dinheiro">Dinheiro</option>
+                                    <option value="debito">Cartão de Débito</option>
+                                    <option value="credito">Cartão de Crédito</option>
+                                    <option value="transferencia">Transferência Bancária</option>
+                                </select>
+                            </div>
+
+                            <div>
+                                <label className="block text-xs font-bold text-neutral-700 uppercase mb-1">
+                                    Data do Recebimento
+                                </label>
+                                <input
+                                    type="date"
+                                    value={baixaDate}
+                                    onChange={(e) => setBaixaDate(e.target.value)}
+                                    className="w-full px-3 py-2 border border-neutral-300 rounded-lg text-sm text-neutral-900 font-medium bg-white focus:outline-none focus:ring-2 focus:ring-neutral-900"
+                                />
+                            </div>
+                        </div>
+
+                        <div className="flex gap-3 pt-2">
+                            <button
+                                onClick={() => setShowBaixaModal(false)}
+                                className="flex-1 py-2.5 border border-neutral-300 rounded-lg text-sm font-bold text-neutral-700 hover:bg-neutral-50 transition-colors"
+                            >
+                                Cancelar
+                            </button>
+                            <button
+                                onClick={handleConfirmBaixa}
+                                disabled={baixaLoading}
+                                className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-sm font-bold transition-colors shadow-sm disabled:opacity-50 flex items-center justify-center gap-1.5"
+                            >
+                                {baixaLoading ? (
+                                    <>
+                                        <Loader2 size={16} className="animate-spin" /> Baixando...
+                                    </>
+                                ) : (
+                                    <>
+                                        <CheckCircle size={16} /> Confirmar Baixa
+                                    </>
+                                )}
+                            </button>
+                        </div>
+                    </div>
+                </div>
             )}
         </div>
     );

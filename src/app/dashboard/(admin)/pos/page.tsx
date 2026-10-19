@@ -44,10 +44,33 @@ export default function POSPage() {
     const [selectedMachine, setSelectedMachine] = useState('');
     const [installments, setInstallments] = useState(1);
     const [discount, setDiscount] = useState(0);
-    const [payments, setPayments] = useState<{ method: string, amount: number, machine?: string }[]>([]);
+    const [payments, setPayments] = useState<{ 
+        method: string, 
+        amount: number, 
+        machine?: string,
+        installments?: number,
+        dueDates?: string[]
+    }[]>([]);
     const [customPaymentAmount, setCustomPaymentAmount] = useState<string>('');
     const [splitMethod, setSplitMethod] = useState<string>('pix');
     const [splitMachine, setSplitMachine] = useState<string>('');
+
+    // Helpers para datas de vencimento de notas
+    const getDefaultDueDate = (daysAhead: number = 30) => {
+        const d = new Date();
+        d.setDate(d.getDate() + daysAhead);
+        const year = d.getFullYear();
+        const month = String(d.getMonth() + 1).padStart(2, '0');
+        const day = String(d.getDate()).padStart(2, '0');
+        return `${year}-${month}-${day}`;
+    };
+
+    const generateDueDates = (count: number) => {
+        return Array.from({ length: count }, (_, i) => getDefaultDueDate(30 * (i + 1)));
+    };
+
+    const [notaInstallments, setNotaInstallments] = useState(1);
+    const [notaDueDates, setNotaDueDates] = useState<string[]>([getDefaultDueDate(30)]);
 
 
     // Delivery State
@@ -345,6 +368,10 @@ export default function POSPage() {
             // 1. Save Sale to Supabase
             const customerId = dbCustomers.find(c => c.name === selectedCustomer)?.id;
             
+            const effectiveInstallments = payments.length > 0 
+                ? (payments.find(p => p.method === 'nota')?.installments || payments.find(p => p.method === 'credito')?.installments || installments)
+                : (splitMethod === 'nota' ? notaInstallments : installments);
+
             const { data: sale, error: saleError } = await supabase
                 .from('sales')
                 .insert([{
@@ -353,13 +380,12 @@ export default function POSPage() {
                     delivery_fee: deliveryFee,
                     discount: discount,
                     payment_method: payments.length > 0 ? payments.map(p => p.method).join(', ') : splitMethod,
-                    installments: installments,
+                    installments: effectiveInstallments,
                     status: (payments.length > 0 ? payments.every(p => p.method !== 'nota') : splitMethod !== 'nota') ? 'completed' : 'pending',
                     user_id: user?.id,
+                    source: saleSource === 'loja' ? 'Loja' : saleSource,
                     created_at: new Date(saleDate + 'T12:00:00').toISOString()
                 }])
-
-
                 .select()
                 .single();
 
@@ -448,7 +474,9 @@ export default function POSPage() {
             const paymentsToProcess = payments.length > 0 ? payments : [{ 
                 method: splitMethod, 
                 amount: total, 
-                machine: ['credito', 'debito', 'pix'].includes(splitMethod) ? splitMachine : undefined 
+                machine: ['credito', 'debito', 'pix'].includes(splitMethod) ? splitMachine : undefined,
+                installments: splitMethod === 'nota' ? notaInstallments : (splitMethod === 'credito' ? installments : 1),
+                dueDates: splitMethod === 'nota' ? (notaDueDates.length === notaInstallments ? notaDueDates : generateDueDates(notaInstallments)) : undefined
             }];
 
             for (const p of paymentsToProcess) {
@@ -457,17 +485,57 @@ export default function POSPage() {
                     ? `Troca: ${returnedItem?.name} por itens novos. Origem: ${saleSource === 'loja' ? 'balcão' : saleSource}`
                     : `Venda ${saleSource === 'loja' ? 'balcão' : 'origem: ' + saleSource}`;
 
-                await addTransaction({
-                    description: transactionDescription,
-                    amount: p.amount,
-                    type: 'income',
-                    category: 'Vendas',
-                    status: p.method === 'nota' ? 'pending' : 'paid',
-                    date: saleDate,
-                    customerName: selectedCustomer,
-                    paymentMethod: fullPaymentMethod,
-                    sale_id: sale.id
-                });
+                if (p.method === 'nota') {
+                    const instCount = p.installments || 1;
+                    const dates = p.dueDates && p.dueDates.length === instCount ? p.dueDates : generateDueDates(instCount);
+
+                    if (instCount > 1) {
+                        for (let i = 0; i < instCount; i++) {
+                            const baseInstAmount = Math.floor((p.amount / instCount) * 100) / 100;
+                            const instAmount = (i === instCount - 1)
+                                ? Number((p.amount - (baseInstAmount * (instCount - 1))).toFixed(2))
+                                : baseInstAmount;
+                            const dueDate = dates[i] || getDefaultDueDate(30 * (i + 1));
+
+                            await addTransaction({
+                                description: `${transactionDescription} (Nota ${i + 1}/${instCount})`,
+                                amount: instAmount,
+                                type: 'income',
+                                category: 'Vendas',
+                                status: 'pending',
+                                date: dueDate,
+                                customerName: selectedCustomer,
+                                paymentMethod: `nota (${i + 1}/${instCount})`,
+                                sale_id: sale.id
+                            });
+                        }
+                    } else {
+                        const dueDate = dates[0] || getDefaultDueDate(30);
+                        await addTransaction({
+                            description: `${transactionDescription} (Nota)`,
+                            amount: p.amount,
+                            type: 'income',
+                            category: 'Vendas',
+                            status: 'pending',
+                            date: dueDate,
+                            customerName: selectedCustomer,
+                            paymentMethod: 'nota',
+                            sale_id: sale.id
+                        });
+                    }
+                } else {
+                    await addTransaction({
+                        description: transactionDescription,
+                        amount: p.amount,
+                        type: 'income',
+                        category: 'Vendas',
+                        status: 'paid',
+                        date: saleDate,
+                        customerName: selectedCustomer,
+                        paymentMethod: fullPaymentMethod,
+                        sale_id: sale.id
+                    });
+                }
             }
 
             // Se a entrega foi grátis pro cliente (deliveryFee state === 0) 
@@ -502,7 +570,11 @@ export default function POSPage() {
                 total: total,
                 subtotal: subtotal + deliveryFee,
                 discount: discount,
-                paymentMethod: paymentsToProcess[0].method === 'credito' && installments > 1 ? `Crédito (${installments}x)` : summaryPayment,
+                paymentMethod: paymentsToProcess[0].method === 'credito' && installments > 1 
+                    ? `Crédito (${installments}x)` 
+                    : (paymentsToProcess[0].method === 'nota' && (paymentsToProcess[0].installments || 1) > 1 
+                        ? `Nota (${paymentsToProcess[0].installments}x)` 
+                        : summaryPayment),
                 customerName: selectedCustomer,
                 customerPhone: dbCustomers.find(c => c.name === selectedCustomer)?.phone || '',
                 sellerName: userProfile?.full_name || user?.user_metadata?.full_name || user?.email?.split('@')[0] || 'Sistema'
@@ -514,6 +586,8 @@ export default function POSPage() {
             setCart([]);
             setSelectedCustomer('Venda Balcão');
             setInstallments(1);
+            setNotaInstallments(1);
+            setNotaDueDates([getDefaultDueDate(30)]);
             setSelectedMachine('');
             setDeliveryMethod('retirada');
             setDeliveryDetails(null);
@@ -539,6 +613,13 @@ export default function POSPage() {
 
     const handleCheckout = () => {
         if (cart.length === 0 && !returnedItem) return;
+
+        // Validar se venda na nota tem cliente cadastrado
+        const isNota = splitMethod === 'nota' || payments.some(p => p.method === 'nota');
+        if (isNota && selectedCustomer === 'Venda Balcão') {
+            alert('Atenção: Para realizar vendas na Nota (A Receber), selecione um cliente cadastrado.');
+            return;
+        }
 
         // Validar se o valor total foi atingido APENAS se o usuário começou a usar multi-pagamento
         const paidAmount = payments.reduce((acc, p) => acc + p.amount, 0);
@@ -992,8 +1073,15 @@ export default function POSPage() {
                                         {payments.map((p, idx) => (
                                             <div key={idx} className="flex items-center justify-between bg-white border border-neutral-200 p-2 rounded text-xs gap-2">
                                                 <div className="flex flex-col flex-1 min-w-0">
-                                                    <span className="font-bold text-neutral-900 uppercase truncate">{p.method}</span>
+                                                    <span className="font-bold text-neutral-900 uppercase truncate">
+                                                        {p.method} {p.installments && p.installments > 1 ? `(${p.installments}x)` : ''}
+                                                    </span>
                                                     {p.machine && <span className="text-[10px] text-neutral-500 truncate">{p.machine}</span>}
+                                                    {p.dueDates && p.dueDates.length > 0 && (
+                                                        <span className="text-[10px] text-amber-700 font-medium">
+                                                            Venc: {p.dueDates.length === 1 ? p.dueDates[0] : `${p.dueDates[0]} (+${p.dueDates.length - 1} parc)`}
+                                                        </span>
+                                                    )}
                                                 </div>
                                                 <div className="flex items-center gap-2">
                                                     <span className="text-xs text-neutral-400">R$</span>
@@ -1024,7 +1112,13 @@ export default function POSPage() {
                                     <div className="grid grid-cols-2 gap-2">
                                         <select
                                             value={splitMethod}
-                                            onChange={(e) => setSplitMethod(e.target.value)}
+                                            onChange={(e) => {
+                                                const method = e.target.value;
+                                                setSplitMethod(method);
+                                                if (method === 'nota' && notaDueDates.length === 0) {
+                                                    setNotaDueDates(generateDueDates(notaInstallments));
+                                                }
+                                            }}
                                             className="px-2 py-1.5 text-xs font-bold border border-neutral-300 rounded-lg bg-neutral-50 text-neutral-900 outline-none focus:ring-1 focus:ring-neutral-900"
                                         >
                                             <option value="pix">Pix</option>
@@ -1065,6 +1159,65 @@ export default function POSPage() {
                                         </div>
                                     )}
 
+                                    {splitMethod === 'nota' && (
+                                        <div className="space-y-2 pt-1 border-t border-neutral-100">
+                                            <div className="flex items-center gap-2">
+                                                <label className="text-[10px] font-bold text-neutral-500 uppercase whitespace-nowrap">Parcelas na Nota:</label>
+                                                <select
+                                                    value={notaInstallments.toString()}
+                                                    onChange={(e) => {
+                                                        const count = parseInt(e.target.value);
+                                                        setNotaInstallments(count);
+                                                        setNotaDueDates(generateDueDates(count));
+                                                    }}
+                                                    className="flex-1 px-2 py-1 text-xs font-bold border border-neutral-300 rounded bg-neutral-50 text-neutral-900 outline-none"
+                                                >
+                                                    {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(num => {
+                                                        const remaining = total - payments.reduce((acc, p) => acc + p.amount, 0);
+                                                        const val = customPaymentAmount ? parseFloat(customPaymentAmount) : Math.max(0, remaining);
+                                                        return (
+                                                            <option key={num} value={num.toString()}>
+                                                                {num === 1 ? `1x À vista (R$ ${val.toFixed(2)})` : `${num}x de R$ ${(val / num).toFixed(2)}`}
+                                                            </option>
+                                                        );
+                                                    })}
+                                                </select>
+                                            </div>
+
+                                            <div className="bg-amber-50/70 p-2.5 rounded-lg border border-amber-200/80 space-y-1.5">
+                                                <span className="text-[10px] font-bold text-amber-900 uppercase block">
+                                                    {notaInstallments === 1 ? 'Data de Recebimento da Nota:' : 'Datas de Vencimento das Parcelas:'}
+                                                </span>
+                                                {notaInstallments === 1 ? (
+                                                    <input
+                                                        type="date"
+                                                        value={notaDueDates[0] || getDefaultDueDate(30)}
+                                                        onChange={(e) => setNotaDueDates([e.target.value])}
+                                                        className="w-full px-2 py-1 text-xs font-medium border border-neutral-300 rounded bg-white text-neutral-900 outline-none focus:ring-1 focus:ring-neutral-900"
+                                                    />
+                                                ) : (
+                                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-36 overflow-y-auto pr-1">
+                                                        {Array.from({ length: notaInstallments }).map((_, i) => (
+                                                            <div key={i} className="flex items-center gap-1.5 bg-white p-1 rounded border border-neutral-200 text-[11px]">
+                                                                <span className="font-bold text-neutral-600 whitespace-nowrap">{i + 1}ª:</span>
+                                                                <input
+                                                                    type="date"
+                                                                    value={notaDueDates[i] || getDefaultDueDate(30 * (i + 1))}
+                                                                    onChange={(e) => {
+                                                                        const updated = [...(notaDueDates.length === notaInstallments ? notaDueDates : generateDueDates(notaInstallments))];
+                                                                        updated[i] = e.target.value;
+                                                                        setNotaDueDates(updated);
+                                                                    }}
+                                                                    className="w-full bg-transparent text-neutral-900 font-medium text-xs outline-none"
+                                                                />
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        </div>
+                                    )}
+
                                     <div className="flex items-center gap-2">
                                         <div className="relative flex-1">
                                             <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs text-neutral-400 font-bold">R$</span>
@@ -1083,10 +1236,14 @@ export default function POSPage() {
                                                 const valToAdd = customPaymentAmount ? parseFloat(customPaymentAmount) : Math.max(0, remaining);
                                                 if (valToAdd <= 0) return;
 
+                                                const currentDueDates = notaDueDates.length === notaInstallments ? notaDueDates : generateDueDates(notaInstallments);
+
                                                 setPayments(prev => [...prev, { 
                                                     method: splitMethod, 
                                                     amount: valToAdd,
-                                                    machine: ['credito', 'debito', 'pix'].includes(splitMethod) ? (splitMachine || selectedMachine) : undefined
+                                                    machine: ['credito', 'debito', 'pix'].includes(splitMethod) ? (splitMachine || selectedMachine) : undefined,
+                                                    installments: splitMethod === 'nota' ? notaInstallments : (splitMethod === 'credito' ? installments : 1),
+                                                    dueDates: splitMethod === 'nota' ? currentDueDates : undefined
                                                 }]);
                                                 setCustomPaymentAmount('');
                                             }}
